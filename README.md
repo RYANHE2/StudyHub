@@ -33,7 +33,8 @@ Run the tests with `.venv/bin/pytest`. To run them on MySQL instead of SQLite, p
 | `app/auth.py`, `groups.py`, `admin.py` | Accounts, study groups, user management and audit log |
 | `app/health.py` | `/health` for the load balancer, `/health/deep` for database and S3 checks |
 | `migrations/` | Alembic database migrations |
-| `scripts/` | Local run, release bundle, EC2 user data |
+| `infra/` | CloudFormation templates |
+| `scripts/` | Local run, AWS start and stop, instance setup |
 
 ## Settings
 
@@ -53,41 +54,49 @@ variables win.
 
 ## Deploy to AWS
 
-1. **Bucket:** private, versioning on, and this CORS rule so browsers can upload. The load
-   balancer address changes each session, hence `*`; the signed link is what controls access.
+`scripts/aws.sh` does the work. Run it from AWS CloudShell in `us-east-1`, or from any machine
+with the AWS CLI and your current Learner Lab credentials.
 
-   ```json
-   [{"AllowedOrigins": ["*"], "AllowedMethods": ["POST"], "AllowedHeaders": ["*"], "MaxAgeSeconds": 3000}]
-   ```
+| Template | Creates | Lifetime |
+|---|---|---|
+| `infra/network.yaml` | VPC, subnets, routes, S3 endpoint | Stays up, free |
+| `infra/security.yaml` | Security groups, bucket, database, settings, alert emails, database alarms | Stays up, holds the data |
+| `infra/compute.yaml` | Load balancer, instances, scaling, alarms, dashboard | One work session |
 
-   Do not add a lifecycle rule that expires old versions under `uploads/`: the app's version
-   history points at them.
-2. **Database users:** one for migrations that owns the schema, and one for the app.
+**First time**
 
-   ```sql
-   CREATE DATABASE studyhub CHARACTER SET utf8mb4;
-   CREATE USER 'studyhub_app'@'%' IDENTIFIED BY '...' REQUIRE SSL;
-   GRANT SELECT, INSERT, UPDATE, DELETE ON studyhub.* TO 'studyhub_app'@'%';
-   ```
-3. **Parameters:** store `SECRET_KEY`, `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `COOKIE_SECURE` and
-   `PROXY_HOPS` under `/studyhub/`, secrets as SecureString.
-4. **Release:** `scripts/build_release.sh`, then upload `dist/studyhub.tar.gz` to `artifacts/`.
-5. **Instances:** use `scripts/userdata.sh` as launch template user data, with the bucket name
-   filled in. The load balancer targets port 8000 and checks `/health`.
-6. **First time only**, in a Session Manager shell on an instance:
+1. `scripts/aws.sh setup you@example.com teammate@example.com` (up to 3 addresses). Each person
+   must click the confirmation link AWS emails them.
+2. `scripts/aws.sh start`. It prints the site address once two instances are healthy. Logging in
+   does not work until the next step.
+3. In the EC2 console, select one instance, then **Connect → Session Manager**, and run:
 
    ```bash
-   sudo -i
-   cd /opt/studyhub && set -a && . /etc/studyhub.env
-   read -rsp 'Schema owner password: ' DB_PASSWORD; export DB_PASSWORD
-   DB_USER=admin venv/bin/flask db upgrade
-   unset DB_PASSWORD
-   venv/bin/flask create-admin you@example.com
+   sudo bash /opt/studyhub/scripts/init_db.sh
+   sudo bash -c 'cd /opt/studyhub && set -a && . /etc/studyhub.env && venv/bin/flask create-admin you@example.com'
    ```
 
-The instance role needs `s3:GetObject`, `s3:GetObjectVersion` and `s3:PutObject` on `uploads/*`,
-`s3:GetObject` on `artifacts/*`, `s3:ListBucket` and `s3:ListBucketVersions` on the bucket, and
-`ssm:GetParametersByPath` on `/studyhub`, plus `kms:Decrypt` for the SecureString key.
+**Every session:** `scripts/aws.sh start`, and **always** `scripts/aws.sh stop` at the end. The
+site address changes each time. AWS restarts a stopped database after 7 days, so run `stop` weekly.
+
+**After changing the code:** `scripts/aws.sh release`, then `stop` and `start`, or replace the
+instances one at a time with
+`aws autoscaling start-instance-refresh --auto-scaling-group-name studyhub`.
+Run `init_db.sh` again if you added a migration.
+
+**If instances never become healthy:** read the `/studyhub/bootstrap` log group in CloudWatch, or
+**Actions → Monitor and troubleshoot → Get system log** on the instance.
+
+**When the project is over** (this destroys all data): run `stop`, empty and delete the
+`studyhub-<account id>` bucket in the S3 console, turn off deletion protection on the database,
+then delete the `studyhub-security` and `studyhub-network` stacks. Delete the final database
+snapshot and the `/studyhub` parameters too.
+
+Instances use the lab's `LabInstanceProfile`. In a normal account the role would need only
+`s3:GetObject`, `s3:GetObjectVersion` and `s3:PutObject` on `uploads/*`, `s3:GetObject` on
+`artifacts/*`, `s3:ListBucket` and `s3:ListBucketVersions` on the bucket, `ssm:GetParametersByPath`
+on `/studyhub`, `kms:Decrypt` for the SecureString key, and the AWS managed policies for Session
+Manager and the CloudWatch agent.
 
 Logs are JSON lines in `/var/log/studyhub/app.log`; start-up output is in `bootstrap.log` beside it.
 

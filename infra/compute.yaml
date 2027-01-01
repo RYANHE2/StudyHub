@@ -1,0 +1,264 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: StudyHub load balancer, instances, scaling, alarms and dashboard. Created for each work session and deleted afterwards to save money.
+
+Parameters:
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  InstanceType: {Type: String, Default: t3.micro}
+  InstanceProfile:
+    Type: String
+    Default: LabInstanceProfile
+    Description: The Learner Lab's ready-made profile. New roles cannot be created there.
+  DemoScaling:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Also scale on requests, which is easier to trigger in a demo than CPU.
+
+Conditions:
+  HasDemoScaling: !Equals [!Ref DemoScaling, "true"]
+
+Resources:
+  # --- Load balancer ---
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: studyhub
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Split [",", !ImportValue studyhub-public-subnets]
+      SecurityGroups: [!ImportValue studyhub-alb-sg]
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: studyhub
+      VpcId: !ImportValue studyhub-vpc
+      TargetType: instance
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref TargetGroup}]
+
+  # --- Instances ---
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: studyhub
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: {Name: !Ref InstanceProfile}
+        SecurityGroupIds: [!ImportValue studyhub-app-sg]
+        CreditSpecification: {CpuCredits: unlimited}
+        MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: volume
+            Tags: [{Key: Name, Value: studyhub-app}]
+        # The real work is in scripts/userdata.sh, which ships in the release.
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                set -euo pipefail
+                mkdir -p /opt/studyhub
+                aws s3 cp "s3://${Bucket}/artifacts/studyhub.tar.gz" /tmp/studyhub.tar.gz
+                tar -xzf /tmp/studyhub.tar.gz -C /opt/studyhub --no-same-owner
+                exec bash /opt/studyhub/scripts/userdata.sh "${Bucket}"
+              - Bucket: !ImportValue studyhub-bucket
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: Listener
+    Properties:
+      AutoScalingGroupName: studyhub
+      VPCZoneIdentifier: !Split [",", !ImportValue studyhub-public-subnets]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: "2"
+      DesiredCapacity: "2"
+      MaxSize: "4"
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      # Installing packages takes a few minutes on a t3.micro. With too short a
+      # grace period the group replaces instances before they ever start.
+      HealthCheckGracePeriod: 300
+      DefaultInstanceWarmup: 180
+      MetricsCollection:
+        - {Granularity: 1Minute, Metrics: [GroupInServiceInstances, GroupDesiredCapacity]}
+      Tags: [{Key: Name, Value: studyhub-app, PropagateAtLaunch: true}]
+
+  # --- Scaling ---
+  CpuScaling:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: {PredefinedMetricType: ASGAverageCPUUtilization}
+        TargetValue: 50
+  RequestScaling:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Condition: HasDemoScaling
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub "${LoadBalancer.LoadBalancerFullName}/${TargetGroup.TargetGroupFullName}"
+        TargetValue: 200
+  # In case someone forgets to run "scripts/aws.sh stop".
+  NightlyShutdown:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      Recurrence: "0 2 * * *"
+      TimeZone: Asia/Kuala_Lumpur
+      MinSize: 0
+      DesiredCapacity: 0
+
+  # --- Alarms ---
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: studyhub-high-cpu
+      AlarmDescription: Average instance CPU above 70% for 5 minutes
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: AutoScalingGroupName, Value: !Ref AutoScalingGroup}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue studyhub-alerts]
+      OKActions: [!ImportValue studyhub-alerts]
+  UnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: studyhub-unhealthy-targets
+      AlarmDescription: One or more unhealthy instances for 2 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !GetAtt TargetGroup.TargetGroupFullName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue studyhub-alerts]
+      OKActions: [!ImportValue studyhub-alerts]
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: studyhub-server-errors
+      AlarmDescription: More than 10 server errors in 5 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions: [{Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue studyhub-alerts]
+      OKActions: [!ImportValue studyhub-alerts]
+  LatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: studyhub-slow-responses
+      AlarmDescription: Slowest tenth of responses above 1.5 seconds for 5 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions: [{Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName}]
+      ExtendedStatistic: p90
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1.5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue studyhub-alerts]
+      OKActions: [!ImportValue studyhub-alerts]
+  CapacityAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: studyhub-low-capacity
+      AlarmDescription: Fewer than 2 running instances for 5 minutes
+      Namespace: AWS/AutoScaling
+      MetricName: GroupInServiceInstances
+      Dimensions: [{Name: AutoScalingGroupName, Value: !Ref AutoScalingGroup}]
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 2
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue studyhub-alerts]
+      OKActions: [!ImportValue studyhub-alerts]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: StudyHub-Ops
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "metric", "x": 0, "y": 0, "width": 12, "height": 6, "properties": {
+            "title": "Instances", "region": "${AWS::Region}", "period": 60, "stat": "Average", "yAxis": {"left": {"min": 0}},
+            "metrics": [
+              ["AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${AutoScalingGroup}"],
+              [".", "GroupDesiredCapacity", ".", "."]]}},
+          {"type": "metric", "x": 12, "y": 0, "width": 12, "height": 6, "properties": {
+            "title": "Instance CPU %", "region": "${AWS::Region}", "period": 300, "stat": "Average", "yAxis": {"left": {"min": 0, "max": 100}},
+            "metrics": [["AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${AutoScalingGroup}"]],
+            "annotations": {"horizontal": [{"label": "Scaling target", "value": 50}]}}},
+          {"type": "metric", "x": 0, "y": 6, "width": 12, "height": 6, "properties": {
+            "title": "Requests and errors", "region": "${AWS::Region}", "period": 60, "stat": "Sum",
+            "metrics": [
+              ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}"],
+              [".", "HTTPCode_Target_5XX_Count", ".", "."],
+              [".", "HTTPCode_ELB_5XX_Count", ".", "."]]}},
+          {"type": "metric", "x": 12, "y": 6, "width": 12, "height": 6, "properties": {
+            "title": "Response time (s)", "region": "${AWS::Region}", "period": 60,
+            "metrics": [
+              ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", {"stat": "p50"}],
+              ["...", {"stat": "p90"}]]}},
+          {"type": "metric", "x": 0, "y": 12, "width": 12, "height": 6, "properties": {
+            "title": "Healthy and unhealthy targets", "region": "${AWS::Region}", "period": 60, "stat": "Maximum", "yAxis": {"left": {"min": 0}},
+            "metrics": [
+              ["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${TargetGroup.TargetGroupFullName}", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}"],
+              [".", "UnHealthyHostCount", ".", ".", ".", "."]]}},
+          {"type": "metric", "x": 12, "y": 12, "width": 12, "height": 6, "properties": {
+            "title": "Database CPU % and connections", "region": "${AWS::Region}", "period": 60, "stat": "Average",
+            "metrics": [
+              ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "studyhub"],
+              [".", "DatabaseConnections", ".", ".", {"yAxis": "right"}]]}}
+        ]}
+
+Outputs:
+  Url:
+    Value: !Sub "http://${LoadBalancer.DNSName}"
+  TargetGroupArn:
+    Value: !Ref TargetGroup
