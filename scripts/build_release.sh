@@ -1,0 +1,7 @@
+#!/bin/bash
+# Build dist/studyhub.tar.gz, the bundle that userdata.sh downloads.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p dist
+tar --exclude='__pycache__' -czf dist/studyhub.tar.gz app migrations wsgi.py gunicorn.conf.py requirements.txt
+echo "Built dist/studyhub.tar.gz"

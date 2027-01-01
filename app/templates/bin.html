@@ -1,0 +1,11 @@
+{% extends "base.html" %}{% from "macros.html" import csrf, when %}
+{% block title %}Bin{% endblock %}
+{% block content %}
+<h1>Bin</h1>
+{% if files %}
+<ul class="rows">{% for file in files %}
+  <li><span>{{ file.name }} · deleted {{ when(file.deleted_at) }}</span>
+    <form method="post" action="{{ url_for('files.undelete', file_id=file.id) }}">{{ csrf() }}<button class="quiet">Restore</button></form></li>
+{% endfor %}</ul>
+{% else %}<p class="empty">The bin is empty.</p>{% endif %}
+{% endblock %}

@@ -1,0 +1,70 @@
+{% extends "base.html" %}{% from "macros.html" import csrf, when, upload_form %}
+{% block title %}{{ file.name }}{% endblock %}
+{% block content %}
+{% set can_edit = level in ('edit', 'owner') %}
+<div class="heading">
+  <div>
+    <h1>{{ file.name }}</h1>
+    <p class="hint">Owned by {{ 'you' if level == 'owner' else file.owner.name }} · {{ file.versions[0].size_bytes | filesize }}
+      {% for t in file.tags %}<span class="tag">{{ t.tag }}</span>{% endfor %}</p>
+  </div>
+  <a class="button" href="{{ url_for('files.download', file_id=file.id) }}">Download</a>
+</div>
+<div class="columns">
+  <section>
+    <h2>Versions</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Version</th><th>Uploaded by</th><th>When</th><th>Size</th><th>S3 ETag</th><th></th></tr></thead>
+      <tbody>
+      {% for v in file.versions %}
+      <tr>
+        <td>{{ v.version_no }}{% if loop.first %} (current){% endif %}</td>
+        <td>{{ v.uploader.name }}</td><td>{{ when(v.uploaded_at) }}</td><td>{{ v.size_bytes | filesize }}</td>
+        <td><code title="{{ v.etag }}">{{ v.etag[:8] }}</code></td>
+        <td class="actions"><a href="{{ url_for('files.download', file_id=file.id, version=v.version_no) }}">Download</a>
+          {% if can_edit and not loop.first %}
+          <form method="post" action="{{ url_for('files.restore_version', file_id=file.id, number=v.version_no) }}">{{ csrf() }}<button class="quiet">Restore</button></form>
+          {% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+
+    <h2>Shared with</h2>
+    {% if shares %}
+    <ul class="rows">
+      {% for s in shares %}
+      <li><span>{{ s.group.name }} · can {{ s.permission }}</span>
+        {% if level == 'owner' %}<form method="post" action="{{ url_for('files.unshare', file_id=file.id, group_id=s.group_id) }}">{{ csrf() }}<button class="quiet">Stop sharing</button></form>{% endif %}</li>
+      {% endfor %}
+    </ul>
+    {% else %}<p class="empty">Not shared with any group.</p>{% endif %}
+    {% if level == 'owner' %}
+      {% if my_groups %}
+      <form class="inline" method="post" action="{{ url_for('files.share', file_id=file.id) }}">
+        {{ csrf() }}
+        <label>Group <select name="group_id">{% for group in my_groups %}<option value="{{ group.id }}">{{ group.name }}</option>{% endfor %}</select></label>
+        <label>Access <select name="permission"><option value="view">Can view</option><option value="edit">Can edit</option></select></label>
+        <button>Share</button>
+      </form>
+      {% else %}<p><a href="{{ url_for('groups.index') }}">Create or join a group</a> to share this file.</p>{% endif %}
+    {% endif %}
+  </section>
+  {% if can_edit %}
+  <aside>
+    <div class="card"><h2>New version</h2>{{ upload_form(extensions, file.id) }}</div>
+    <div class="card"><h2>Details</h2>
+      <form class="stack" method="post" action="{{ url_for('files.edit', file_id=file.id) }}">
+        {{ csrf() }}
+        <label>Name <input name="name" value="{{ file.name }}" maxlength="255" required></label>
+        <label>Tags <input name="tags" value="{{ file.tags | map(attribute='tag') | join(', ') }}"></label>
+        <button>Save</button>
+      </form>
+    </div>
+    {% if level == 'owner' %}
+    <form method="post" action="{{ url_for('files.delete', file_id=file.id) }}">{{ csrf() }}<button class="danger">Move to bin</button></form>
+    {% endif %}
+  </aside>
+  {% endif %}
+</div>
+{% endblock %}

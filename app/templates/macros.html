@@ -1,0 +1,29 @@
+{% macro csrf() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endmacro %}
+
+{% macro when(moment) %}<time datetime="{{ moment.isoformat() }}Z">{{ moment.strftime('%d %b %Y, %H:%M') }} UTC</time>{% endmacro %}
+
+{% macro pager(page, endpoint) %}
+{% if page.pages > 1 %}
+<nav class="pager" aria-label="Pages">
+  {% if page.has_prev %}<a href="{{ url_for(endpoint, page=page.prev_num, **kwargs) }}">Previous</a>{% endif %}
+  <span>Page {{ page.page }} of {{ page.pages }}</span>
+  {% if page.has_next %}<a href="{{ url_for(endpoint, page=page.next_num, **kwargs) }}">Next</a>{% endif %}
+</nav>
+{% endif %}
+{% endmacro %}
+
+{% macro upload_form(extensions, file_id=none) %}
+<form class="upload stack" data-start="{{ url_for('files.start_upload') }}"
+      data-complete="{{ url_for('files.complete_upload') }}" {% if file_id %}data-file-id="{{ file_id }}"{% endif %}>
+  <label>File
+    <input type="file" name="file" required accept="{% for e in extensions %}.{{ e }}{{ ',' if not loop.last }}{% endfor %}">
+  </label>
+  {% if not file_id %}
+  <label>Tags <input name="tags" placeholder="networks, week 3"></label>
+  {% endif %}
+  <button>{{ 'Upload new version' if file_id else 'Upload' }}</button>
+  <progress max="1" value="0" hidden></progress>
+  <p class="status" role="status"></p>
+  <p class="hint">Up to 20 MB. Documents, slides, spreadsheets, text and images.</p>
+</form>
+{% endmacro %}
