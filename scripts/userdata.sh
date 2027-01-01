@@ -1,18 +1,16 @@
 #!/bin/bash
-# EC2 user data for Amazon Linux 2023. Set the two values below in the launch
-# template (or substitute them from CloudFormation) before using it.
+# Sets up one Amazon Linux 2023 instance. The launch template in
+# infra/compute.yaml unpacks the release into /opt/studyhub and then runs:
+#   bash /opt/studyhub/scripts/userdata.sh <bucket>
 set -euo pipefail
-BUCKET="REPLACE_WITH_BUCKET"
-RELEASE="artifacts/studyhub.tar.gz"
+BUCKET="${1:?Usage: userdata.sh <bucket>}"
 
-mkdir -p /var/log/studyhub /opt/studyhub
+mkdir -p /var/log/studyhub
 exec > >(tee -a /var/log/studyhub/bootstrap.log) 2>&1
 
 dnf install -y python3.12 python3.12-pip
 id studyhub &>/dev/null || useradd --system --home-dir /opt/studyhub --shell /sbin/nologin studyhub
 
-aws s3 cp "s3://$BUCKET/$RELEASE" /tmp/studyhub.tar.gz
-tar -xzf /tmp/studyhub.tar.gz -C /opt/studyhub
 curl -fsS --retry 3 -o /opt/studyhub/rds-ca.pem \
   https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 python3.12 -m venv /opt/studyhub/venv
@@ -55,3 +53,26 @@ UNIT
 
 systemctl daemon-reload
 systemctl enable --now studyhub
+
+# Logs, memory and disk. The site works without it, so a failure is not fatal.
+cat > /tmp/cloudwatch.json <<'AGENT'
+{
+  "agent": {"metrics_collection_interval": 60, "omit_hostname": true},
+  "metrics": {
+    "namespace": "StudyHub",
+    "append_dimensions": {"AutoScalingGroupName": "${aws:AutoScalingGroupName}"},
+    "metrics_collected": {
+      "mem": {"measurement": ["mem_used_percent"]},
+      "disk": {"measurement": ["used_percent"], "resources": ["/"], "drop_device": true}
+    }
+  },
+  "logs": {"logs_collected": {"files": {"collect_list": [
+    {"file_path": "/var/log/studyhub/app.log", "log_group_name": "/studyhub/app", "log_stream_name": "{instance_id}"},
+    {"file_path": "/var/log/studyhub/bootstrap.log", "log_group_name": "/studyhub/bootstrap", "log_stream_name": "{instance_id}"}
+  ]}}}
+}
+AGENT
+if dnf install -y amazon-cloudwatch-agent; then
+  /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+    -a fetch-config -m ec2 -s -c file:/tmp/cloudwatch.json || echo "CloudWatch agent did not start"
+fi

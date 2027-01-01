@@ -1,0 +1,260 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: StudyHub security groups, file bucket, database, app settings, and alert topic. Holds all the data, so it stays up between sessions.
+
+Parameters:
+  AlertEmail1: {Type: String, Default: ""}
+  AlertEmail2: {Type: String, Default: ""}
+  AlertEmail3: {Type: String, Default: ""}
+  CookieSecure:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Keep false while the site is plain HTTP, or nobody can log in.
+  BillingAlarm:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Needs billing alerts, which the Learner Lab may not allow.
+
+Conditions:
+  HasEmail1: !Not [!Equals [!Ref AlertEmail1, ""]]
+  HasEmail2: !Not [!Equals [!Ref AlertEmail2, ""]]
+  HasEmail3: !Not [!Equals [!Ref AlertEmail3, ""]]
+  HasBillingAlarm: !Equals [!Ref BillingAlarm, "true"]
+
+Resources:
+  # --- Security groups: internet -> load balancer -> app -> database ---
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: StudyHub load balancer
+      VpcId: !ImportValue studyhub-vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: Web}
+      Tags: [{Key: Name, Value: studyhub-alb-sg}]
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: StudyHub instances
+      VpcId: !ImportValue studyhub-vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: Load balancer only
+      Tags: [{Key: Name, Value: studyhub-app-sg}]
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: StudyHub database
+      VpcId: !ImportValue studyhub-vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+          Description: App instances only
+      Tags: [{Key: Name, Value: studyhub-db-sg}]
+
+  # --- Files ---
+  Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate  # a failed first setup can simply be repeated
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "studyhub-${AWS::AccountId}"
+      # The app's version history points at old object versions, so no lifecycle
+      # rule may expire them.
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # Browsers upload straight to S3. The site address changes every session,
+      # hence "*"; the signed link is what controls access.
+      CorsConfiguration:
+        CorsRules:
+          - {AllowedOrigins: ["*"], AllowedMethods: [POST], AllowedHeaders: ["*"], MaxAge: 3000}
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: RequireTls
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  # --- Database ---
+  DbSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: StudyHub private subnets
+      SubnetIds: !Split [",", !ImportValue studyhub-private-subnets]
+  DbParameters:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: StudyHub - require TLS and log slow queries
+      Family: mysql8.4
+      Parameters:
+        require_secure_transport: "1"
+        slow_query_log: "1"
+        long_query_time: "1"
+        log_output: FILE
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: studyhub
+      DBName: studyhub
+      Engine: mysql
+      # MySQL 8.0 left standard support in July 2026 and costs extra per hour.
+      EngineVersion: "8.4"
+      EngineLifecycleSupport: open-source-rds-extended-support-disabled
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: "20"
+      StorageType: gp2
+      StorageEncrypted: true
+      MultiAZ: false
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DbSubnets
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      DBParameterGroupName: !Ref DbParameters
+      MasterUsername: admin
+      # Created by scripts/aws.sh. Kept outside /studyhub so the app never loads it.
+      MasterUserPassword: "{{resolve:ssm-secure:/studyhub-admin/DB_PASSWORD}}"
+      BackupRetentionPeriod: 7
+      CopyTagsToSnapshot: true
+      # scripts/aws.sh turns on deletion protection after setup. Setting it here
+      # would block the clean-up if the first setup fails part-way.
+      EnableCloudwatchLogsExports: [error, slowquery]
+
+  # --- App settings. SECRET_KEY and DB_PASSWORD are added by scripts/aws.sh,
+  #     because CloudFormation cannot create SecureString values. ---
+  DbHostSetting:
+    Type: AWS::SSM::Parameter
+    Properties: {Name: /studyhub/DB_HOST, Type: String, Value: !GetAtt Database.Endpoint.Address}
+  DbUserSetting:
+    Type: AWS::SSM::Parameter
+    Properties: {Name: /studyhub/DB_USER, Type: String, Value: studyhub_app}
+  CookieSecureSetting:
+    Type: AWS::SSM::Parameter
+    Properties: {Name: /studyhub/COOKIE_SECURE, Type: String, Value: !Ref CookieSecure}
+  ProxyHopsSetting:
+    Type: AWS::SSM::Parameter
+    Properties: {Name: /studyhub/PROXY_HOPS, Type: String, Value: "1"}
+
+  # --- Logs and alerts ---
+  AppLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /studyhub/app, RetentionInDays: 7}
+  BootstrapLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /studyhub/bootstrap, RetentionInDays: 7}
+
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties: {TopicName: studyhub-alerts}
+  AlertSubscription1:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail1
+    Properties: {TopicArn: !Ref Alerts, Protocol: email, Endpoint: !Ref AlertEmail1}
+  AlertSubscription2:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail2
+    Properties: {TopicArn: !Ref Alerts, Protocol: email, Endpoint: !Ref AlertEmail2}
+  AlertSubscription3:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail3
+    Properties: {TopicArn: !Ref Alerts, Protocol: email, Endpoint: !Ref AlertEmail3}
+
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: studyhub-database-cpu
+      AlarmDescription: Database CPU above 80% for 10 minutes
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Database}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alerts]
+      OKActions: [!Ref Alerts]
+  DbStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: studyhub-database-storage
+      AlarmDescription: Database free space below 2 GB
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Database}]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2147483648
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alerts]
+      OKActions: [!Ref Alerts]
+  DbConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: studyhub-database-connections
+      AlarmDescription: More than 50 database connections
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Database}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 50
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alerts]
+      OKActions: [!Ref Alerts]
+  SpendAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasBillingAlarm
+    Properties:
+      AlarmName: studyhub-billing
+      AlarmDescription: Estimated charges above 5 US dollars
+      Namespace: AWS/Billing
+      MetricName: EstimatedCharges
+      Dimensions: [{Name: Currency, Value: USD}]
+      Statistic: Maximum
+      Period: 21600
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alerts]
+
+Outputs:
+  BucketName:
+    Value: !Ref Bucket
+    Export: {Name: studyhub-bucket}
+  AlbSecurityGroup:
+    Value: !Ref AlbSecurityGroup
+    Export: {Name: studyhub-alb-sg}
+  AppSecurityGroup:
+    Value: !Ref AppSecurityGroup
+    Export: {Name: studyhub-app-sg}
+  AlertTopic:
+    Value: !Ref Alerts
+    Export: {Name: studyhub-alerts}
+  DatabaseEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
