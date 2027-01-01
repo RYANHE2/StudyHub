@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% from "macros.html" import csrf, when, pager %}
+{% block title %}Users{% endblock %}
+{% block content %}
+<h1>Users</h1>
+<div class="scroll"><table>
+  <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Joined</th><th></th></tr></thead>
+  <tbody>{% for u in page.items %}
+  <tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td>{{ u.role }}</td><td>{{ 'Active' if u.is_active else 'Disabled' }}</td><td>{{ when(u.created_at) }}</td>
+    <td>{% if u.id != user.id %}<form class="actions" method="post" action="{{ url_for('admin.update_user', user_id=u.id) }}">{{ csrf() }}
+      <button class="quiet" name="action" value="{{ 'disable' if u.is_active else 'enable' }}">{{ 'Disable' if u.is_active else 'Enable' }}</button>
+      <button class="quiet" name="action" value="{{ 'make_student' if u.is_admin else 'make_admin' }}">{{ 'Make student' if u.is_admin else 'Make admin' }}</button></form>{% endif %}</td></tr>
+  {% endfor %}</tbody>
+</table></div>
+{{ pager(page, 'admin.users') }}
+{% endblock %}

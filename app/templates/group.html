@@ -1,0 +1,26 @@
+{% extends "base.html" %}{% from "macros.html" import csrf %}
+{% block title %}{{ group.name }}{% endblock %}
+{% block content %}
+{% set owns = group.owner_id == user.id %}
+<h1>{{ group.name }}</h1>
+<p>Join code: <code>{{ group.join_code }}</code>. Anyone with this code can join.</p>
+<div class="columns">
+  <section>
+    <h2>Shared files</h2>
+    {% if shares %}<ul class="rows">{% for s in shares %}
+      <li><a href="{{ url_for('files.detail', file_id=s.file_id) }}">{{ s.file.name }}</a><span class="hint">{{ s.file.owner.name }} · can {{ s.permission }}</span></li>
+    {% endfor %}</ul>
+    {% else %}<p class="empty">Nothing shared yet. Open one of your files to share it here.</p>{% endif %}
+  </section>
+  <aside>
+    <div class="card"><h2>Members</h2>
+      <ul class="rows">{% for m in group.members %}
+        <li><span>{{ m.user.name }}{% if m.user_id == group.owner_id %} (owner){% endif %}</span>
+          {% if m.user_id != group.owner_id and (owns or m.user_id == user.id) %}
+          <form method="post" action="{{ url_for('groups.remove', group_id=group.id, user_id=m.user_id) }}">{{ csrf() }}<button class="quiet">{{ 'Leave' if m.user_id == user.id else 'Remove' }}</button></form>
+          {% endif %}</li>
+      {% endfor %}</ul></div>
+    {% if owns %}<form method="post" action="{{ url_for('groups.delete', group_id=group.id) }}" data-confirm="Delete this group for everyone?">{{ csrf() }}<button class="danger">Delete group</button></form>{% endif %}
+  </aside>
+</div>
+{% endblock %}

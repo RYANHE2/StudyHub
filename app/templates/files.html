@@ -1,0 +1,35 @@
+{% extends "base.html" %}{% from "macros.html" import when, pager, upload_form %}
+{% block content %}
+<div class="columns">
+  <section>
+    <h1>Files</h1>
+    <form class="search" role="search">
+      <input type="search" name="q" value="{{ q }}" aria-label="Search files" placeholder="Search by name, tag or owner">
+      <button>Search</button>
+    </form>
+    {% if page.items %}
+    <div class="scroll"><table>
+      <thead><tr><th>Name</th><th>Owner</th><th>Version</th><th>Size</th><th>Updated</th></tr></thead>
+      <tbody>
+      {% for file in page.items %}
+      <tr>
+        <td><a href="{{ url_for('files.detail', file_id=file.id) }}">{{ file.name }}</a>
+          {% for t in file.tags %}<a class="tag" href="{{ url_for('files.index', q=t.tag) }}">{{ t.tag }}</a>{% endfor %}</td>
+        <td>{{ 'You' if file.owner_id == user.id else file.owner.name }}</td>
+        <td>{{ file.versions[0].version_no }}</td>
+        <td>{{ file.versions[0].size_bytes | filesize }}</td>
+        <td>{{ when(file.updated_at) }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {{ pager(page, 'files.index', q=q) }}
+    {% elif q %}
+    <p class="empty">No files match “{{ q }}”.</p>
+    {% else %}
+    <p class="empty">No files yet. Upload one, or join a group to see what others share.</p>
+    {% endif %}
+  </section>
+  <aside class="card"><h2>Upload a file</h2>{{ upload_form(extensions) }}</aside>
+</div>
+{% endblock %}

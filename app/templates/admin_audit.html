@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% from "macros.html" import when, pager %}
+{% block title %}Audit log{% endblock %}
+{% block content %}
+<h1>Audit log</h1>
+<div class="scroll"><table>
+  <thead><tr><th>When</th><th>User</th><th>Action</th><th>Detail</th><th>Address</th></tr></thead>
+  <tbody>{% for row in page.items %}
+  <tr><td>{{ when(row.created_at) }}</td><td>{{ row.user.email if row.user else 'Unknown' }}</td><td>{{ row.action }}</td><td>{{ row.detail }}</td><td>{{ row.ip }}</td></tr>
+  {% endfor %}</tbody>
+</table></div>
+{{ pager(page, 'admin.audit') }}
+{% endblock %}
